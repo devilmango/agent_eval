@@ -31,9 +31,12 @@ from agent_eval.drafts import (
     promote_scenario_draft, review_scenario_draft, verify_minimized_failure_draft,
 )
 from agent_eval.conformance import (check_grader_conformance, check_runner_conformance,
-                                    run_conformance_matrix)
+                                    investigate_conformance_flakes, run_conformance_matrix)
 from agent_eval.conformance_history import (ConformanceHistoryError, conformance_trend_report,
-                                            load_conformance_history, record_conformance_report,
+                                            compare_conformance_releases, evaluate_conformance_gate,
+                                            html_conformance_trend_report, load_conformance_history,
+                                            merge_conformance_histories, record_conformance_report,
+                                            text_conformance_release_comparison,
                                             text_conformance_trend_report)
 from agent_eval.gate_profiles import GateProfileError, evaluate_release_gates, load_gate_profile, text_release_gate_report
 from agent_eval.graders import GraderError, load_grader_registry, load_judge_registry
@@ -354,6 +357,17 @@ def build_parser() -> argparse.ArgumentParser:
     conformance.add_argument("--format", choices=("text", "json"), default="text")
     conformance.add_argument("--output", type=Path, help="write the conformance report to a file")
 
+    conformance_flakes = commands.add_parser(
+        "conformance-flakes", help="rerun failed fixture cases and classify intermittent outcomes",
+    )
+    conformance_flakes.add_argument("plugin_type", choices=("runner", "grader"))
+    conformance_flakes.add_argument("name", help="installed runner or grader entry-point name")
+    conformance_flakes.add_argument("--suite", required=True, type=Path, help="fixture suite YAML")
+    conformance_flakes.add_argument("--repetitions", type=int, default=5, help="reruns per failed fixture (minimum: 2)")
+    conformance_flakes.add_argument("--seed", type=int, default=0, help="base seed for runner replays")
+    conformance_flakes.add_argument("--format", choices=("text", "json"), default="text")
+    conformance_flakes.add_argument("--output", type=Path)
+
     conformance_matrix = commands.add_parser(
         "conformance-matrix", help="run plugin conformance fixtures across Python and Agent Eval environments",
     )
@@ -379,6 +393,7 @@ def build_parser() -> argparse.ArgumentParser:
     conformance_history_record.add_argument("report", type=Path, help="conformance or matrix JSON report")
     conformance_history_record.add_argument("--store", required=True, type=Path, help="append-only history JSONL")
     conformance_history_record.add_argument("--plugin-version", help="plugin release represented by this report")
+    conformance_history_record.add_argument("--report-link", help="URL or relative link to the source report")
     conformance_history_record.add_argument("--format", choices=("text", "json"), default="text")
     conformance_history_record.add_argument("--output", type=Path)
     conformance_history_trend = conformance_history_commands.add_parser(
@@ -388,8 +403,36 @@ def build_parser() -> argparse.ArgumentParser:
     conformance_history_trend.add_argument("--plugin", help="filter by plugin entry-point name")
     conformance_history_trend.add_argument("--target", help="filter by compatibility target")
     conformance_history_trend.add_argument("--limit", type=int, help="use only the latest N target runs")
-    conformance_history_trend.add_argument("--format", choices=("text", "json"), default="text")
+    conformance_history_trend.add_argument("--format", choices=("text", "json", "html"), default="text")
     conformance_history_trend.add_argument("--output", type=Path)
+    conformance_history_compare = conformance_history_commands.add_parser(
+        "compare", help="compare conformance outcomes between two plugin releases",
+    )
+    conformance_history_compare.add_argument("store", type=Path, help="conformance history JSONL")
+    conformance_history_compare.add_argument("--plugin", required=True, help="plugin entry-point name")
+    conformance_history_compare.add_argument("--baseline-version", required=True, help="baseline plugin release")
+    conformance_history_compare.add_argument("--candidate-version", required=True, help="candidate plugin release")
+    conformance_history_compare.add_argument("--target", help="limit comparison to one compatibility target")
+    conformance_history_compare.add_argument("--format", choices=("text", "json"), default="text")
+    conformance_history_compare.add_argument("--output", type=Path)
+    conformance_history_gate = conformance_history_commands.add_parser(
+        "gate", help="fail on conformance regressions against a selected release",
+    )
+    conformance_history_gate.add_argument("store", type=Path, help="conformance history JSONL")
+    conformance_history_gate.add_argument("--plugin", required=True, help="plugin entry-point name")
+    conformance_history_gate.add_argument("--baseline-version", required=True, help="baseline plugin release")
+    conformance_history_gate.add_argument("--candidate-version", help="candidate release (defaults to latest)")
+    conformance_history_gate.add_argument("--target", help="limit comparison to one compatibility target")
+    conformance_history_gate.add_argument("--policy", type=Path, help="YAML per-check severities and exceptions")
+    conformance_history_gate.add_argument("--format", choices=("text", "json"), default="text")
+    conformance_history_gate.add_argument("--output", type=Path)
+    conformance_history_merge = conformance_history_commands.add_parser(
+        "merge", help="merge compatible histories and remove exact duplicate run IDs",
+    )
+    conformance_history_merge.add_argument("sources", nargs="+", type=Path, help="input history JSONL files")
+    conformance_history_merge.add_argument("--output", required=True, type=Path, help="merged history JSONL")
+    conformance_history_merge.add_argument("--format", choices=("text", "json"), default="text")
+    conformance_history_merge.add_argument("--summary-file", type=Path, help="write merge summary to a file")
 
     investigate = commands.add_parser("investigate", help="rerun failed scenarios to classify reproducibility")
     investigate.add_argument("scenarios", type=Path, help="scenario YAML file or directory")
@@ -741,22 +784,91 @@ def main(argv: list[str] | None = None) -> int:
             _write_output(args.output, rendered)
             return 0 if report["passed"] else 1
 
+        if args.command == "conformance-flakes":
+            if args.plugin_type == "runner":
+                plugin = load_runner(args.name)
+                plugin_factory = lambda: load_runner(args.name)
+            else:
+                plugin = load_grader_registry().get(args.name)
+                if plugin is None:
+                    raise GraderError(f"unknown grader '{args.name}'")
+                plugin_factory = lambda: load_grader_registry()[args.name]
+            report = investigate_conformance_flakes(
+                args.plugin_type, plugin, args.suite,
+                repetitions=args.repetitions, seed=args.seed, plugin_factory=plugin_factory,
+            )
+            if args.format == "json":
+                rendered = json.dumps(report, indent=2, ensure_ascii=False)
+            else:
+                lines = [f"Conformance flake investigation: {report['initial_failure_count']} failed fixture(s)",
+                         f"Reruns per failure: {report['repetitions_per_failure']}; base seed: {report['seed']}"]
+                lines.extend(f"  {item['classification'].upper():>12}  {item['case']}: "
+                             f"{sum(run['status'] == 'passed' for run in item['repetitions'])} passed, "
+                             f"{sum(run['status'] == 'failed' for run in item['repetitions'])} failed"
+                             for item in report["investigated"])
+                rendered = "\n".join(lines)
+            _write_output(args.output, rendered)
+            return 0
+
         if args.command == "conformance-history":
             if args.conformance_history_command == "record":
                 report = record_conformance_report(
                     args.report, args.store, plugin_version=args.plugin_version,
+                    report_link=args.report_link,
                 )
                 rendered = json.dumps(report, indent=2, ensure_ascii=False) if args.format == "json" else (
                     f"Recorded {report['record_count']} conformance target run(s) for "
                     f"{report['plugin_version']} in {report['store']}"
                 )
-            else:
+            elif args.conformance_history_command == "trend":
                 history_rows = load_conformance_history(args.store)
-                report = conformance_trend_report(
-                    history_rows, plugin=args.plugin, target=args.target, limit=args.limit,
+                if args.format == "html":
+                    rendered = html_conformance_trend_report(
+                        history_rows, plugin=args.plugin, target=args.target, limit=args.limit,
+                    )
+                else:
+                    report = conformance_trend_report(
+                        history_rows, plugin=args.plugin, target=args.target, limit=args.limit,
+                    )
+                    rendered = (json.dumps(report, indent=2, ensure_ascii=False)
+                                if args.format == "json" else text_conformance_trend_report(report))
+                _write_output(args.output, rendered)
+                return 0
+            elif args.conformance_history_command == "compare":
+                report = compare_conformance_releases(
+                    load_conformance_history(args.store), plugin=args.plugin,
+                    baseline_version=args.baseline_version, candidate_version=args.candidate_version,
+                    target=args.target,
                 )
                 rendered = (json.dumps(report, indent=2, ensure_ascii=False)
-                            if args.format == "json" else text_conformance_trend_report(report))
+                            if args.format == "json" else text_conformance_release_comparison(report))
+                _write_output(args.output, rendered)
+                return 0
+            elif args.conformance_history_command == "gate":
+                report = evaluate_conformance_gate(
+                    load_conformance_history(args.store), plugin=args.plugin,
+                    baseline_version=args.baseline_version, candidate_version=args.candidate_version,
+                    target=args.target, policy_path=args.policy,
+                )
+                if args.format == "json":
+                    rendered = json.dumps(report, indent=2, ensure_ascii=False)
+                else:
+                    lines = [f"Conformance gate: {'PASS' if report['passed'] else 'FAIL'}",
+                             f"Plugin: {report['plugin']} {report['baseline_version']} -> {report['candidate_version']}",
+                             f"Errors: {report['error_count']}; warnings: {report['warning_count']}"]
+                    lines.extend(f"  {item['disposition'].upper():>9} {item['target']} / {item['check']}: "
+                                 f"{item['kind']} ({item['baseline_status']} -> {item['candidate_status']})"
+                                 for item in report["findings"])
+                    rendered = "\n".join(lines)
+                _write_output(args.output, rendered)
+                return 0 if report["passed"] else 1
+            else:
+                report = merge_conformance_histories(args.sources, args.output)
+                rendered = (json.dumps(report, indent=2, ensure_ascii=False) if args.format == "json" else
+                            f"Merged {report['merged_count']} run(s) from {report['input_count']} files; "
+                            f"removed {report['duplicates_removed']} duplicate(s) into {report['output']}")
+                _write_output(args.summary_file, rendered)
+                return 0
             _write_output(args.output, rendered)
             return 0
 

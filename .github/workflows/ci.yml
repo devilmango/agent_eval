@@ -35,9 +35,16 @@ jobs:
       - name: Validate grader fixtures and Python compatibility matrix
         run: |
           agent-eval conformance grader contains_all --suite examples/conformance/grader-suite.yaml --format json --output agent-eval-grader-conformance.json
+          agent-eval conformance-flakes grader contains_all --suite examples/conformance/grader-suite.yaml --repetitions 2 --format json --output agent-eval-conformance-flakes.json
           agent-eval conformance-matrix grader contains_all --suite examples/conformance/grader-suite.yaml --targets examples/conformance/targets.yaml --format json --output agent-eval-conformance-matrix.json
+          agent-eval conformance-history record agent-eval-conformance-matrix.json --store agent-eval-conformance-history.jsonl --plugin-version 0.0.0
           agent-eval conformance-history record agent-eval-conformance-matrix.json --store agent-eval-conformance-history.jsonl --plugin-version 0.1.0
-          agent-eval conformance-history trend agent-eval-conformance-history.jsonl --format json --output agent-eval-conformance-trend.json
+          agent-eval conformance-history gate agent-eval-conformance-history.jsonl --plugin contains_all --baseline-version 0.0.0 --candidate-version 0.1.0 --format json --output agent-eval-conformance-gate.json
+          agent-eval conformance-history compare agent-eval-conformance-history.jsonl --plugin contains_all --baseline-version 0.0.0 --candidate-version 0.1.0 --format json --output agent-eval-conformance-release-comparison.json
+          cp agent-eval-conformance-history.jsonl agent-eval-conformance-history-shard.jsonl
+          agent-eval conformance-history merge agent-eval-conformance-history.jsonl agent-eval-conformance-history-shard.jsonl --output agent-eval-conformance-history-merged.jsonl
+          agent-eval conformance-history trend agent-eval-conformance-history-merged.jsonl --format json --output agent-eval-conformance-trend.json
+          agent-eval conformance-history trend agent-eval-conformance-history-merged.jsonl --format html --output agent-eval-conformance-dashboard.html
       - name: Check repeated-run confidence gate
         run: agent-eval repeat scenarios/ --runs examples/responses.jsonl examples/responses.jsonl --min-runs 2 --confidence 0.95 --min-pass-rate 0.60 --strict --format html --output agent-eval-stability.html
       - name: Audit scenario coverage and mutation sensitivity
@@ -88,9 +95,14 @@ jobs:
             agent-eval-grounding-calibration.json
             agent-eval-safety.json
             agent-eval-grader-conformance.json
+            agent-eval-conformance-flakes.json
             agent-eval-conformance-matrix.json
+            agent-eval-conformance-gate.json
+            agent-eval-conformance-release-comparison.json
             agent-eval-conformance-history.jsonl
+            agent-eval-conformance-history-merged.jsonl
             agent-eval-conformance-trend.json
+            agent-eval-conformance-dashboard.html
             agent-eval-stability.html
             agent-eval-coverage.json
             agent-eval-mutations.json

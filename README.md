@@ -781,9 +781,66 @@ agent-eval conformance-history record conformance-matrix.json \
   --store conformance-history.jsonl --plugin-version 1.4.0
 agent-eval conformance-history trend conformance-history.jsonl \
   --plugin my-agent --format json --output conformance-trend.json
+agent-eval conformance-history trend conformance-history.jsonl \
+  --format html --output conformance-dashboard.html
 ```
 
-`record` accepts both single-plugin conformance reports and compatibility matrices. It stores check names/statuses, release labels, and runtime targets, without fixture inputs or observed answer content. Keep the JSONL store as a CI artifact or in durable storage across releases; each trend row reports the current status, full recorded timeline, first failure, first regression after a passing run, and the release where outcomes first became intermittent. Use `--target` to narrow the view to one matrix environment and `--limit N` to inspect its most recent target runs. Compare release tags from the same plugin lineage to avoid mixing unrelated builds.
+`record` accepts both single-plugin conformance reports and compatibility matrices. It stores check names/statuses, release labels, runtime targets, and a link to the source report, without fixture inputs or observed answer content. The default report link is the report filename; pass `--report-link` with a CI artifact URL or relative URL when the report lives elsewhere. Keep the JSONL store as a CI artifact or in durable storage across releases; each trend row reports the current status, full recorded timeline, first failure, first regression after a passing run, and the release where outcomes first became intermittent. Use `--target` to narrow the view to one matrix environment and `--limit N` to inspect its most recent target runs. Compare release tags from the same plugin lineage to avoid mixing unrelated builds.
+
+Compare two plugin releases directly:
+
+```bash
+agent-eval conformance-history compare conformance-history.jsonl \
+  --plugin my-agent --baseline-version 1.3.0 --candidate-version 1.4.0 \
+  --format json --output release-comparison.json
+```
+
+The comparison reports new and fixed failures, added/removed/changed checks, and Python or Agent Eval version changes for each compatibility target. It includes the baseline and candidate run counts and supports `--target` to compare one matrix target.
+
+The standalone HTML dashboard includes plugin and target selectors, a from/through release range, per-check timelines, runtime versions, and links to the recorded source reports. It has no external JavaScript dependencies and safely treats report labels and links as data.
+
+Gate a release against a selected baseline. The default severity is `error`; named checks or glob patterns can be warnings or ignored. Exceptions require a reason and can expire on a date:
+
+```yaml
+schema_version: 1
+default_severity: error
+checks:
+  "fixture:experimental-*": warning
+  cancellation: ignore
+exceptions:
+  - check: fixture:known-intermittent
+    reason: "Tracked in PLUGIN-42 while cancellation support is refactored"
+    expires: "2027-03-01"
+```
+
+```bash
+agent-eval conformance-history gate conformance-history.jsonl \
+  --plugin my-agent --baseline-version 1.3.0 --candidate-version 1.4.0 \
+  --policy conformance-gate.yaml --format json
+```
+
+Stable passes that fail, become intermittent, or disappear are reported as regressions. New failed or intermittent checks are also reported. Error findings return exit code `1`; warnings are visible without failing CI. Active exceptions suppress a finding, and expired exceptions stop suppressing it. If `--candidate-version` is omitted, the latest recorded release for the plugin is selected.
+
+Investigate failed fixture cases with repeated runs. Runner suites receive a different `execution_control` seed on each retry; grader fixtures are simply invoked again. Passing fixtures are not rerun:
+
+```bash
+agent-eval conformance-flakes runner my-agent \
+  --suite examples/conformance/runner-suite.yaml \
+  --repetitions 5 --seed 100 --format json --output conformance-flakes.json
+```
+
+The report classifies initially failing cases as `consistent`, `intermittent`, or `unreproduced` and lists each retry status and seed. Investigation is diagnostic and returns `0` when it completes; use the JSON result in a separate gate if a particular classification should block a release.
+
+Combine histories gathered by parallel CI jobs or repositories:
+
+```bash
+agent-eval conformance-history merge \
+  artifacts/job-a/conformance-history.jsonl \
+  artifacts/job-b/conformance-history.jsonl \
+  --output conformance-history-merged.jsonl
+```
+
+Merge accepts the current history schema, removes exact duplicate `run_id` records, and rejects conflicting records or unsupported schema versions without replacing the destination. The merged JSONL can be passed to `trend` or `gate`.
 
 Compare a candidate run with a baseline to see scenario regressions and metric changes:
 

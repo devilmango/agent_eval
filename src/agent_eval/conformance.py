@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict
 from inspect import Parameter, signature
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 import subprocess
 import tempfile
@@ -251,7 +251,9 @@ def _check_fixture_determinism(runner: AgentRunner, cases: list[dict[str, Any]])
         return False, f"could not repeat fixture trace: {exc}"
 
 
-def _run_runner_suite(runner: AgentRunner, cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _run_runner_suite(
+    runner: AgentRunner, cases: list[dict[str, Any]], *, seed: int | None = None,
+) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for case in cases:
         row: dict[str, Any] = {"name": case["name"], "status": "failed"}
@@ -266,10 +268,10 @@ def _run_runner_suite(runner: AgentRunner, cases: list[dict[str, Any]]) -> list[
             if cancellation is not None:
                 if not isinstance(cancellation, dict):
                     raise ConformanceError("cancellation must be a mapping")
-                row.update(_run_cancellation_case(runner, scenario, cancellation))
+                row.update(_run_cancellation_case(runner, scenario, cancellation, seed=seed))
             elif expected_error is not None:
                 try:
-                    execute_scenarios([scenario], runner)
+                    execute_scenarios([scenario], runner, seed=seed)
                     error = None
                 except Exception as exc:
                     error = exc
@@ -278,7 +280,7 @@ def _run_runner_suite(runner: AgentRunner, cases: list[dict[str, Any]]) -> list[
             else:
                 if not isinstance(expected_trace, dict) or not expected_trace:
                     raise ConformanceError("expected_trace must be a non-empty mapping")
-                [result] = execute_scenarios([scenario], runner)
+                [result] = execute_scenarios([scenario], runner, seed=seed)
                 if not result.turns:
                     raise ConformanceError("runner result did not include a structured turn trace")
                 for turn in result.turns:
@@ -295,7 +297,7 @@ def _run_runner_suite(runner: AgentRunner, cases: list[dict[str, Any]]) -> list[
 
 
 def _run_cancellation_case(
-    runner: AgentRunner, scenario: Scenario, config: Mapping[str, Any],
+    runner: AgentRunner, scenario: Scenario, config: Mapping[str, Any], *, seed: int | None = None,
 ) -> dict[str, Any]:
     delay_ms = config.get("after_start_ms", 20)
     timeout = config.get("timeout_seconds", 2.0)
@@ -323,7 +325,7 @@ def _run_cancellation_case(
     def execute() -> None:
         try:
             outcome["results"] = execute_scenarios(
-                [scenario], _StartedRunner(), cancel_event=cancelled, stats=outcome["stats"],
+                [scenario], _StartedRunner(), cancel_event=cancelled, stats=outcome["stats"], seed=seed,
             )
         except Exception as exc:
             outcome["error"] = exc
@@ -347,6 +349,70 @@ def _run_cancellation_case(
     if outcome["results"] or outcome["stats"].get("cancelled", 0) != 1:
         return {"status": "failed", "detail": "scenario completed instead of being cancelled"}
     return {"status": "passed", "detail": "in-flight scenario stopped after cancellation"}
+
+
+def investigate_conformance_flakes(
+    plugin_type: str, plugin: Any, suite: Path | Mapping[str, Any], *,
+    repetitions: int = 5, seed: int = 0, plugin_factory: Callable[[], Any] | None = None,
+) -> dict[str, Any]:
+    """Rerun initially failing fixtures and classify whether failures persist."""
+    if plugin_type not in {"runner", "grader"}:
+        raise ConformanceError("plugin type must be runner or grader")
+    if isinstance(repetitions, bool) or not isinstance(repetitions, int) or repetitions < 2:
+        raise ConformanceError("flake investigation needs at least two repetitions")
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ConformanceError("flake investigation seed must be an integer")
+    cases = _load_suite(suite, plugin_type)
+    seed_supported = False
+    if plugin_type == "runner":
+        try:
+            parameters = signature(plugin.run_turn).parameters.values()
+            seed_supported = any(parameter.name == "execution_control"
+                                 or parameter.kind == Parameter.VAR_KEYWORD for parameter in parameters)
+        except (AttributeError, TypeError, ValueError):
+            seed_supported = False
+    initial = (_run_runner_suite(plugin, cases, seed=seed) if plugin_type == "runner"
+               else _run_grader_suite(plugin, cases))
+    failed = [(case, result) for case, result in zip(cases, initial)
+              if result.get("status") != "passed"]
+    investigations = []
+    for case, first_result in failed:
+        retries = []
+        for attempt in range(repetitions):
+            run_seed = seed + attempt + 1
+            active_plugin = plugin_factory() if plugin_factory is not None else plugin
+            result = (_run_runner_suite(active_plugin, [case], seed=run_seed)[0] if plugin_type == "runner"
+                      else _run_grader_suite(active_plugin, [case])[0])
+            retries.append({
+                "repetition": attempt + 1,
+                "seed": run_seed if plugin_type == "runner" else None,
+                "status": result.get("status", "failed"),
+                "detail": result.get("detail", ""),
+            })
+        statuses = {item["status"] for item in retries}
+        classification = ("intermittent" if "passed" in statuses and "failed" in statuses
+                          else ("consistent" if "failed" in statuses else "unreproduced"))
+        investigations.append({
+            "case": case["name"],
+            "initial_status": first_result.get("status", "failed"),
+            "initial_detail": first_result.get("detail", ""),
+            "classification": classification,
+            "repetitions": retries,
+        })
+    return {
+        "schema_version": 1,
+        "plugin_type": plugin_type,
+        "case_count": len(cases),
+        "initial_failure_count": len(failed),
+        "repetitions_per_failure": repetitions,
+        "seed": seed if plugin_type == "runner" else None,
+        "runner_accepts_execution_control": seed_supported if plugin_type == "runner" else None,
+        "seed_delivery": "execution_control.seed" if seed_supported else None,
+        "investigated": investigations,
+        "consistent_count": sum(item["classification"] == "consistent" for item in investigations),
+        "intermittent_count": sum(item["classification"] == "intermittent" for item in investigations),
+        "unreproduced_count": sum(item["classification"] == "unreproduced" for item in investigations),
+    }
 
 
 def _grade_shape(value: Any) -> tuple[bool, str]:
