@@ -1,0 +1,39 @@
+stages:
+  - test
+  - evaluate
+
+variables:
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+
+cache:
+  paths:
+    - .cache/pip
+
+unit-tests:
+  stage: test
+  image: python:3.12
+  script:
+    - python -m pip install --upgrade pip
+    - python -m pip install -e ".[signing]"
+    - python -m unittest discover -s tests -v
+
+agent-evaluation:
+  stage: evaluate
+  image: python:3.12
+  needs: [unit-tests]
+  script:
+    - python -m pip install -e .
+    - agent-eval run scenarios/ --responses examples/responses.jsonl --strict --format junit --output agent-eval-junit.xml
+    - agent-eval run scenarios/ --responses examples/responses.jsonl --strict --format sarif --output agent-eval.sarif
+    - agent-eval run scenarios/ --responses examples/responses.jsonl --strict --format html --output agent-eval-report.html
+    - agent-eval repeat scenarios/ --runs examples/responses.jsonl examples/responses.jsonl --min-runs 2 --bootstrap-samples 500 --min-pass-rate 0.30 --strict --format json --output agent-eval-stability.json
+  artifacts:
+    when: always
+    reports:
+      junit: agent-eval-junit.xml
+    paths:
+      - agent-eval-junit.xml
+      - agent-eval.sarif
+      - agent-eval-report.html
+      - agent-eval-stability.json
+    expire_in: 30 days

@@ -378,7 +378,7 @@ def repeated_html_report(report: dict) -> str:
         scenario_rows.append(
             f"<tr><th scope=\"row\">{escape(scenario['scenario'])}</th>"
             f"<td>{scenario['passed_runs']}/{scenario['total_runs']}</td>"
-            f"<td>{scenario['pass_rate'] * 100:.1f}% (Wilson {scenario['confidence_interval']['lower'] * 100:.1f}–{scenario['confidence_interval']['upper'] * 100:.1f}%)</td>"
+            f"<td>{scenario['pass_rate'] * 100:.1f}% (run-cluster {scenario['confidence_interval']['lower'] * 100:.1f}–{scenario['confidence_interval']['upper'] * 100:.1f}%)</td>"
             f"<td>{escape(failed_runs)}</td></tr>"
         )
     flaky_rows = []
@@ -419,7 +419,7 @@ def repeated_html_report(report: dict) -> str:
             <div class="metric"><span>Mean pass rate</span><strong>{pass_stats['mean'] * 100:.1f}%</strong></div>
             <div class="metric"><span>Sample standard deviation</span><strong>{escape(format_percent(pass_stats['sample_stddev']))}</strong></div>
             <div class="metric"><span>Observed range</span><strong>{pass_stats['min'] * 100:.1f}%–{pass_stats['max'] * 100:.1f}%</strong></div>
-            <div class="metric"><span>{report['confidence'] * 100:.0f}% Wilson interval</span><strong>{pass_stats['confidence_interval']['lower'] * 100:.1f}%–{pass_stats['confidence_interval']['upper'] * 100:.1f}%</strong></div>
+            <div class="metric"><span>{report['confidence'] * 100:.0f}% run-cluster interval</span><strong>{pass_stats['confidence_interval']['lower'] * 100:.1f}%–{pass_stats['confidence_interval']['upper'] * 100:.1f}%</strong></div>
           </div>
         </section>
         <section aria-labelledby="metrics-heading">

@@ -10,6 +10,8 @@ import shutil
 import tempfile
 from typing import Any
 
+import yaml
+
 from agent_eval import __version__
 from agent_eval.adapters import result_as_dict
 from agent_eval.models import AgentResult, EvaluationReport, Scenario
@@ -18,6 +20,7 @@ from agent_eval.results import load_results
 from agent_eval.scenarios import load_scenarios
 from agent_eval.scoring import evaluate
 from agent_eval.versioning import snapshot as scenario_snapshot
+from agent_eval.redaction import RedactionRule, redact_document, redact_object
 
 
 class BundleError(ValueError):
@@ -43,6 +46,7 @@ def create_bundle(
     results: dict[str, AgentResult],
     report: EvaluationReport,
     run_config: dict[str, Any],
+    redaction_rules: list[RedactionRule] | None = None,
 ) -> dict[str, Any]:
     """Create a new, self-contained run directory and fail if target exists."""
     if target.exists():
@@ -63,22 +67,24 @@ def create_bundle(
                 raise BundleError(f"scenario file {source} is outside source root {source_root}") from exc
             destination = scenario_dir / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, destination)
+            _copy_scenario(source, destination, redaction_rules or [])
             copied.add(str(relative))
         manifest = source_root / "scenario-set.yaml"
         if manifest.is_file() and "scenario-set.yaml" not in copied:
-            shutil.copyfile(manifest, scenario_dir / "scenario-set.yaml")
+            _copy_scenario(manifest, scenario_dir / "scenario-set.yaml", redaction_rules or [])
 
         ordered_results = [results[scenario.name] for scenario in scenarios if scenario.name in results]
-        result_text = "".join(json.dumps(result_as_dict(result), ensure_ascii=False) + "\n"
+        result_text = "".join(json.dumps(redact_document(result_as_dict(result), redaction_rules or []), ensure_ascii=False) + "\n"
                               for result in ordered_results)
         (temporary / "results.jsonl").write_text(result_text, encoding="utf-8")
         if any(isinstance(result.metadata.get("provenance"), dict) for result in ordered_results):
-            _write_json(temporary / "provenance-manifest.json", provenance_manifest(ordered_results))
-        _write_json(temporary / "report.json", report.as_dict())
+            _write_json(temporary / "provenance-manifest.json",
+                        redact_document(provenance_manifest(ordered_results), redaction_rules or []))
+        _write_json(temporary / "report.json", redact_object(report, redaction_rules or []).as_dict())
         snapshot_data = scenario_snapshot(scenarios, source_root)
-        _write_json(temporary / "scenario-snapshot.json", snapshot_data)
-        _write_json(temporary / "run-config.json", run_config)
+        _write_json(temporary / "scenario-snapshot.json",
+                    redact_document(snapshot_data, redaction_rules or []))
+        _write_json(temporary / "run-config.json", redact_document(run_config, redaction_rules or []))
         files = {}
         for path in sorted(item for item in temporary.rglob("*") if item.is_file()):
             files[path.relative_to(temporary).as_posix()] = _hash(path)
@@ -97,6 +103,18 @@ def create_bundle(
     except Exception:
         shutil.rmtree(temporary, ignore_errors=True)
         raise
+
+
+def _copy_scenario(source: Path, destination: Path, rules: list[RedactionRule]) -> None:
+    if not rules:
+        shutil.copyfile(source, destination)
+        return
+    try:
+        document = yaml.safe_load(source.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise BundleError(f"could not redact scenario file {source}: {exc}") from exc
+    redacted = redact_document(document, rules)
+    destination.write_text(yaml.safe_dump(redacted, sort_keys=False, allow_unicode=True), encoding="utf-8")
 
 
 def verify_bundle(root: Path) -> dict[str, Any]:

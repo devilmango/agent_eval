@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import MISSING, dataclass, fields, is_dataclass, replace
 import json
 from pathlib import Path
 import re
@@ -47,7 +47,7 @@ def load_redaction_rules(path: Path | None) -> list[RedactionRule]:
         normalized = re.sub(r"\[\*\]", ".*", path_value).strip(".")
         if not tokens or ".".join(tokens) != normalized:
             raise RedactionError(f"redaction rule {index} has an invalid path: {path_value}")
-        if tokens == ("*",) or action not in {"remove", "mask"}:
+        if tokens == ("*",) or ("**" in tokens and tokens[-1] == "**") or action not in {"remove", "mask"}:
             raise RedactionError(f"redaction rule {index} must target a field and use remove or mask")
         required = item.get("required", False)
         if not isinstance(required, bool):
@@ -69,10 +69,113 @@ def redact_document(
     return output
 
 
+def redact_object(value: Any, rules: list[RedactionRule]) -> Any:
+    """Redact a dataclass or JSON-like value while preserving dataclass types."""
+    if not rules:
+        return value
+    original = _to_document(value)
+    redacted = redact_document(original, rules)
+    _redact_trace_aliases(redacted, rules)
+    return _restore_types(value, original, redacted)
+
+
+def _redact_trace_aliases(document: Any, rules: list[RedactionRule]) -> None:
+    """Expose trace timeline values under their canonical result field names."""
+    if not isinstance(document, dict):
+        return
+    rows = document.get("scenarios", document.get("scores", []))
+    if not isinstance(rows, list):
+        return
+    for score in rows:
+        if not isinstance(score, dict):
+            continue
+        for grade in score.get("answer_grades", []):
+            if isinstance(grade, dict) and isinstance(grade.get("feedback"), str):
+                grade["feedback"] = _redact_alias("answer", grade["feedback"], rules)
+        for diagnostic in score.get("diagnostics", []):
+            if not isinstance(diagnostic, dict) or diagnostic.get("category") not in {"answer_grader", "evidence"}:
+                continue
+            for field in ("message", "actual"):
+                if isinstance(diagnostic.get(field), str):
+                    diagnostic[field] = _redact_alias("answer", diagnostic[field], rules)
+        for event in score.get("trace_timeline", []):
+            if not isinstance(event, dict) or "observed" not in event:
+                continue
+            kind = event.get("kind")
+            if kind == "answer":
+                event["observed"] = _redact_alias("answer", event["observed"], rules)
+            elif kind == "tool_call" and isinstance(event["observed"], dict):
+                value = _redact_alias("tool_calls", [event["observed"]], rules)
+                event["observed"] = value[0] if isinstance(value, list) and value else "[REDACTED]"
+
+
+def _redact_alias(field: str, value: Any, rules: list[RedactionRule]) -> Any:
+    wrapper = redact_document({field: value}, rules)
+    return wrapper.get(field, "[REDACTED]")
+
+
+def _to_document(value: Any) -> Any:
+    if is_dataclass(value) and not isinstance(value, type):
+        return {field.name: _to_document(getattr(value, field.name)) for field in fields(value)}
+    if isinstance(value, dict):
+        return {key: _to_document(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_to_document(item) for item in value]
+    return value
+
+
+def _restore_types(template: Any, original: Any, redacted: Any) -> Any:
+    if is_dataclass(template) and not isinstance(template, type):
+        if not isinstance(redacted, dict):
+            return redacted
+        updates = {}
+        for field in fields(template):
+            if field.name in redacted:
+                updates[field.name] = _restore_types(
+                    getattr(template, field.name), original.get(field.name), redacted[field.name]
+                )
+            elif field.default is not MISSING:
+                updates[field.name] = field.default
+            elif field.default_factory is not MISSING:
+                updates[field.name] = field.default_factory()
+            else:
+                updates[field.name] = None
+        return replace(template, **updates)
+    if isinstance(template, dict):
+        if not isinstance(redacted, dict):
+            return redacted
+        return {
+            key: _restore_types(template[key], original.get(key), value)
+            for key, value in redacted.items() if key in template
+        }
+    if isinstance(template, tuple):
+        if not isinstance(redacted, list):
+            return redacted
+        values = [
+            _restore_types(template[index], original[index], value)
+            if index < len(template) and index < len(original) else value
+            for index, value in enumerate(redacted)
+        ]
+        return tuple(values)
+    if isinstance(template, list):
+        if not isinstance(redacted, list):
+            return redacted
+        return [
+            _restore_types(template[index], original[index], value)
+            if index < len(template) and index < len(original) else value
+            for index, value in enumerate(redacted)
+        ]
+    return redacted
+
+
 def _apply(node: Any, path: tuple[str, ...], action: str, replacement: Any) -> int:
     if not path:
         return 0
     key, *tail = path
+    if key == "**":
+        matched = _apply(node, tuple(tail), action, replacement)
+        children = list(node.values()) if isinstance(node, dict) else list(node) if isinstance(node, list) else []
+        return matched + sum(_apply(child, path, action, replacement) for child in children)
     if key == "*":
         if isinstance(node, list):
             if not tail:

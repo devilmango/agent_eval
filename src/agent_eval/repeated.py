@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections import Counter
+from math import ceil
+import random
 from statistics import NormalDist, mean, stdev
 from typing import Any
 
@@ -43,9 +45,110 @@ def wilson_interval(successes: int, trials: int, confidence: float = 0.95) -> tu
     return max(0.0, center - margin), min(1.0, center + margin)
 
 
+def cluster_bootstrap_interval(
+    cluster_values: list[float], confidence: float = 0.95, *, samples: int = 4000, seed: int = 0,
+) -> tuple[float, float]:
+    """Bootstrap whole independent runs, preserving within-run scenario dependence."""
+    if len(cluster_values) < 2:
+        raise ValueError("cluster bootstrap requires at least two independent runs")
+    if not 0.5 < confidence < 1:
+        raise ValueError("confidence must be greater than 0.5 and less than 1")
+    if isinstance(samples, bool) or not isinstance(samples, int) or samples < 100:
+        raise ValueError("bootstrap samples must be an integer of at least 100")
+    rng = random.Random(seed)
+    count = len(cluster_values)
+    estimates = sorted(
+        sum(cluster_values[rng.randrange(count)] for _ in range(count)) / count
+        for _ in range(samples)
+    )
+    tail = (1 - confidence) / 2
+    lower = estimates[max(0, int(tail * samples))]
+    upper = estimates[min(samples - 1, int((1 - tail) * samples))]
+    return lower, upper
+
+
+def _effective_wilson_interval(rate: float, effective_trials: float, confidence: float) -> tuple[float, float]:
+    """Continuous-trial Wilson guard against degenerate bootstrap samples."""
+    z = NormalDist().inv_cdf(0.5 + confidence / 2)
+    denominator = 1 + z * z / effective_trials
+    center = (rate + z * z / (2 * effective_trials)) / denominator
+    variance = rate * (1 - rate) / effective_trials + z * z / (4 * effective_trials**2)
+    margin = z * variance**0.5 / denominator
+    return max(0.0, center - margin), min(1.0, center + margin)
+
+
+def _estimate_run_icc(outcomes: list[list[bool]]) -> float:
+    run_count = len(outcomes)
+    scenario_count = len(outcomes[0]) if outcomes else 0
+    if scenario_count <= 1 or run_count <= 1:
+        return 0.0
+    means = [sum(row) / scenario_count for row in outcomes]
+    mean_of_means = mean(means)
+    ms_between = scenario_count * sum((value - mean_of_means) ** 2 for value in means) / (run_count - 1)
+    within_vars = [
+        sum((float(item) - row_mean) ** 2 for item in row) / (scenario_count - 1)
+        for row, row_mean in zip(outcomes, means)
+    ]
+    ms_within = mean(within_vars)
+    denominator = ms_between + (scenario_count - 1) * ms_within
+    if denominator == 0:
+        return 1.0
+    return min(1.0, max(0.0, (ms_between - ms_within) / denominator))
+
+
+def plan_sample_size(
+    *, baseline_rate: float, minimum_effect: float, scenario_count: int,
+    confidence: float = 0.95, target_power: float = 0.8,
+    intraclass_correlation: float = 0.0,
+) -> dict[str, Any]:
+    """Estimate independent run clusters for a two-sided proportion comparison."""
+    if not 0 < baseline_rate < 1:
+        raise ValueError("baseline rate must be greater than 0 and less than 1")
+    if not 0 < minimum_effect <= 1 or baseline_rate + minimum_effect > 1:
+        raise ValueError("minimum effect must be positive and baseline plus effect cannot exceed 1")
+    if isinstance(scenario_count, bool) or not isinstance(scenario_count, int) or scenario_count < 1:
+        raise ValueError("scenario count must be a positive integer")
+    if not 0.5 < confidence < 1 or not 0.5 < target_power < 1:
+        raise ValueError("confidence and target power must be between 0.5 and 1")
+    if not 0 <= intraclass_correlation <= 1:
+        raise ValueError("intraclass correlation must be between 0 and 1")
+    candidate = baseline_rate + minimum_effect
+    pooled = (baseline_rate + candidate) / 2
+    z_alpha = NormalDist().inv_cdf(0.5 + confidence / 2)
+    z_power = NormalDist().inv_cdf(target_power)
+    numerator = (
+        z_alpha * (2 * pooled * (1 - pooled)) ** 0.5
+        + z_power * (baseline_rate * (1 - baseline_rate) + candidate * (1 - candidate)) ** 0.5
+    ) ** 2
+    independent_observations = ceil(numerator / (minimum_effect**2))
+    design_effect = 1 + (scenario_count - 1) * intraclass_correlation
+    estimated_runs = max(2, ceil(independent_observations * design_effect / scenario_count))
+    effective_observations = estimated_runs * scenario_count / design_effect
+    return {
+        "baseline_rate": baseline_rate,
+        "candidate_rate": candidate,
+        "minimum_effect": minimum_effect,
+        "scenario_count_per_run": scenario_count,
+        "confidence": confidence,
+        "target_power": target_power,
+        "intraclass_correlation": intraclass_correlation,
+        "design_effect": design_effect,
+        "independent_observations_required": independent_observations,
+        "estimated_independent_runs_required": estimated_runs,
+        "effective_observations_at_estimate": effective_observations,
+        "method": "normal_approximation_with_equal_sized_run_clusters",
+        "assumptions": [
+            "two-sided comparison of independent baseline and candidate proportions",
+            "equal scenario count in every run",
+            "constant within-run intraclass correlation",
+            "approximate normal power calculation; use a pilot to estimate correlation",
+        ],
+    }
+
+
 def analyze_repeated_runs(
     reports: list[EvaluationReport], *, confidence: float = 0.95,
-    scenarios: list[Scenario] | None = None,
+    scenarios: list[Scenario] | None = None, bootstrap_samples: int = 4000, seed: int = 0,
 ) -> dict[str, Any]:
     if len(reports) < 2:
         raise ValueError("Repeated-run analysis requires at least two evaluation runs")
@@ -60,9 +163,16 @@ def analyze_repeated_runs(
     if not 0.5 < confidence < 1:
         raise ValueError("confidence must be greater than 0.5 and less than 1")
     pass_rates = [report.passed / report.total if report.total else 0.0 for report in reports]
-    successes = sum(report.passed for report in reports)
-    trials = sum(report.total for report in reports)
-    lower, upper = wilson_interval(successes, trials, confidence) if trials else (0.0, 1.0)
+    bootstrap_lower, bootstrap_upper = cluster_bootstrap_interval(
+        pass_rates, confidence, samples=bootstrap_samples, seed=seed,
+    )
+    outcome_matrix = [[score.passed for score in report.scores] for report in reports]
+    run_icc = _estimate_run_icc(outcome_matrix)
+    scenario_count = len(scenario_names)
+    design_effect = 1 + (scenario_count - 1) * run_icc
+    effective_trials = len(reports) * scenario_count / design_effect
+    guarded_lower, guarded_upper = _effective_wilson_interval(mean(pass_rates), effective_trials, confidence)
+    lower, upper = min(bootstrap_lower, guarded_lower), max(bootstrap_upper, guarded_upper)
     metrics: dict[str, dict[str, float | None]] = {}
     for metric in METRICS:
         values = [getattr(report, metric) for report in reports]
@@ -90,7 +200,15 @@ def analyze_repeated_runs(
         )
         failure_totals.update(reasons)
         passed = sum(outcomes)
-        scenario_lower, scenario_upper = wilson_interval(passed, len(outcomes), confidence)
+        scenario_bootstrap_lower, scenario_bootstrap_upper = cluster_bootstrap_interval(
+            [float(value) for value in outcomes], confidence,
+            samples=bootstrap_samples, seed=seed + len(scenario_rows),
+        )
+        scenario_guard_lower, scenario_guard_upper = _effective_wilson_interval(
+            passed / len(outcomes), len(outcomes), confidence,
+        )
+        scenario_lower = min(scenario_bootstrap_lower, scenario_guard_lower)
+        scenario_upper = max(scenario_bootstrap_upper, scenario_guard_upper)
         scenario_rows.append(
             {
                 "scenario": name,
@@ -116,6 +234,11 @@ def analyze_repeated_runs(
         "runs": len(reports),
         "scenario_count": len(scenario_names),
         "confidence": confidence,
+        "confidence_interval_method": "run_cluster_bootstrap",
+        "bootstrap_samples": bootstrap_samples,
+        "bootstrap_seed": seed,
+        "estimated_run_intraclass_correlation": run_icc,
+        "effective_scenario_observations": effective_trials,
         "pass_rate": {**_statistics(pass_rates), "confidence_interval": {"lower": lower, "upper": upper}},
         "run_pass_rates": pass_rates,
         "metrics": metrics,
@@ -215,7 +338,7 @@ def text_repeated_report(report: dict[str, Any]) -> str:
         f"Pass rate mean: {pass_stats['mean'] * 100:.1f}%",
         f"Pass rate sample stddev: {_percent_or_na(pass_stats['sample_stddev'])}",
         f"Pass rate range: {pass_stats['min'] * 100:.1f}%–{pass_stats['max'] * 100:.1f}%",
-        f"Pass rate {report['confidence'] * 100:.0f}% Wilson interval: "
+        f"Pass rate {report['confidence'] * 100:.0f}% run-cluster bootstrap interval: "
         f"{pass_stats['confidence_interval']['lower'] * 100:.1f}%–"
         f"{pass_stats['confidence_interval']['upper'] * 100:.1f}%",
         "",
@@ -232,7 +355,7 @@ def text_repeated_report(report: dict[str, Any]) -> str:
     for scenario in report["scenarios"]:
         lines.append(
             f"  {scenario['scenario']}: {scenario['passed_runs']}/{scenario['total_runs']} "
-            f"({scenario['pass_rate'] * 100:.1f}%; Wilson "
+            f"({scenario['pass_rate'] * 100:.1f}%; run-cluster bootstrap "
             f"{scenario['confidence_interval']['lower'] * 100:.1f}–"
             f"{scenario['confidence_interval']['upper'] * 100:.1f}%)"
         )

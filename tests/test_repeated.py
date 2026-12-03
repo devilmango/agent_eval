@@ -1,7 +1,8 @@
 import unittest
 
 from agent_eval.models import AgentResult, EvaluationReport, Scenario, ScenarioScore
-from agent_eval.repeated import analyze_repeated_runs, wilson_interval
+from agent_eval.repeated import (analyze_repeated_runs, cluster_bootstrap_interval,
+                                 plan_sample_size, wilson_interval)
 from agent_eval.report import repeated_html_report
 from agent_eval.scoring import evaluate
 
@@ -35,8 +36,9 @@ class RepeatedRunTests(unittest.TestCase):
         self.assertAlmostEqual(result["pass_rate"]["sample_stddev"], 2**-0.5)
         self.assertEqual(result["scenarios"][0]["passed_runs"], 1)
         self.assertEqual(result["scenarios"][0]["failed_run_numbers"], [2])
-        self.assertGreater(result["pass_rate"]["confidence_interval"]["lower"], 0)
-        self.assertLess(result["pass_rate"]["confidence_interval"]["lower"], 0.5)
+        self.assertEqual(result["confidence_interval_method"], "run_cluster_bootstrap")
+        self.assertEqual(result["pass_rate"]["confidence_interval"]["lower"], 0.0)
+        self.assertEqual(result["pass_rate"]["confidence_interval"]["upper"], 1.0)
 
     def test_requires_at_least_two_runs(self):
         with self.assertRaisesRegex(ValueError, "at least two"):
@@ -65,6 +67,17 @@ class RepeatedRunTests(unittest.TestCase):
         lower, upper = wilson_interval(6, 6)
         self.assertAlmostEqual(lower, 0.6097, places=3)
         self.assertEqual(upper, 1.0)
+
+    def test_cluster_bootstrap_is_reproducible_and_power_plan_accounts_for_correlation(self):
+        values = [0.5, 0.75, 1.0, 0.75]
+        self.assertEqual(cluster_bootstrap_interval(values, samples=500, seed=4),
+                         cluster_bootstrap_interval(values, samples=500, seed=4))
+        independent = plan_sample_size(baseline_rate=0.8, minimum_effect=0.05,
+                                       scenario_count=20, intraclass_correlation=0.0)
+        correlated = plan_sample_size(baseline_rate=0.8, minimum_effect=0.05,
+                                      scenario_count=20, intraclass_correlation=0.2)
+        self.assertGreater(correlated["estimated_independent_runs_required"],
+                           independent["estimated_independent_runs_required"])
 
     def test_flakiness_report_groups_reasons_and_run_instability_slices(self):
         scenario = Scenario(

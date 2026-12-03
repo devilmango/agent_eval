@@ -18,6 +18,7 @@ from time import monotonic, perf_counter
 from typing import Any, Protocol
 
 from agent_eval.models import AgentResult, AgentTurnResult, Scenario, ScenarioTurn, ToolCall, TraceEvent
+from agent_eval.redaction import RedactionRule, redact_document
 from agent_eval.tools import ToolSandbox
 
 
@@ -159,6 +160,7 @@ def execute_scenarios(
     stats: dict[str, int] | None = None, provider_key: str | None = None,
     provider_limits: Mapping[str, int] | None = None, scenario_timeout: float | None = None,
     cancel_event: Event | None = None, seed: int | None = None,
+    redaction_rules: list[RedactionRule] | None = None,
 ) -> list[AgentResult]:
     """Execute scenarios concurrently with limits, deadlines, resume, and cache support.
 
@@ -183,7 +185,7 @@ def execute_scenarios(
     names = [scenario.name for scenario in scenarios]
     if len(names) != len(set(names)):
         raise RunnerError("scenario names must be unique for execution checkpoints")
-    identity = execution_runner_key(runner_key or _runner_key(runner), seed)
+    identity = execution_runner_key(runner_key or _runner_key(runner), seed, redaction_rules)
     if checkpoint and cache and checkpoint.resolve() == cache.resolve():
         raise RunnerError("checkpoint and cache paths must be different")
     checkpoint_state = _read_state(checkpoint, identity) if checkpoint else _empty_state(identity)
@@ -249,7 +251,7 @@ def execute_scenarios(
                 continue
             completed[scenario.name] = result
             _save_completed(scenario, result, fingerprints[scenario.name], identity,
-                            checkpoint_state, cache_state, checkpoint, cache)
+                            checkpoint_state, cache_state, checkpoint, cache, redaction_rules)
     else:
         with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="agent-eval") as pool:
             while next_index < len(missing) or active:
@@ -272,7 +274,7 @@ def execute_scenarios(
                         continue
                     completed[scenario.name] = result
                     _save_completed(scenario, result, fingerprints[scenario.name], identity,
-                                    checkpoint_state, cache_state, checkpoint, cache)
+                                    checkpoint_state, cache_state, checkpoint, cache, redaction_rules)
             cancelled += len(missing) - next_index
 
     if stats is not None:
@@ -364,9 +366,15 @@ def _runner_key(runner: AgentRunner) -> str:
     return f"{cls.__module__}.{cls.__qualname__}@{getattr(runner, 'version', 'unspecified')}"
 
 
-def execution_runner_key(runner_key: str, seed: int | None = None) -> str:
+def execution_runner_key(
+    runner_key: str, seed: int | None = None, redaction_rules: list[RedactionRule] | None = None,
+) -> str:
     """Include explicit randomness in cache identity to avoid cross-seed reuse."""
-    return f"{runner_key}#seed={seed}" if seed is not None else runner_key
+    identity = f"{runner_key}#seed={seed}" if seed is not None else runner_key
+    if redaction_rules:
+        policy = json.dumps([asdict(rule) for rule in redaction_rules], sort_keys=True, default=str)
+        identity += "#redaction=" + hashlib.sha256(policy.encode("utf-8")).hexdigest()
+    return identity
 
 
 def _scenario_fingerprint(scenario: Scenario) -> str:
@@ -432,14 +440,14 @@ def _result_from_state(value: Any, scenario_name: str) -> AgentResult:
 def _save_completed(
     scenario: Scenario, result: AgentResult, fingerprint: str, runner_key: str,
     checkpoint_state: dict[str, Any], cache_state: dict[str, Any],
-    checkpoint: Path | None, cache: Path | None,
+    checkpoint: Path | None, cache: Path | None, redaction_rules: list[RedactionRule] | None = None,
 ) -> None:
     from agent_eval.adapters import result_as_dict
 
     entry = {
         "fingerprint": fingerprint,
         "updated_at": datetime.now(timezone.utc).isoformat(),
-        "result": result_as_dict(result),
+        "result": redact_document(result_as_dict(result), redaction_rules or []),
     }
     for state in (checkpoint_state, cache_state):
         state["results"][scenario.name] = entry

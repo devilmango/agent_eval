@@ -60,10 +60,13 @@ from agent_eval.report import (html_report, json_report, junit_report, repeated_
                                sarif_report, text_report)
 from agent_eval.redaction import (
     RedactionError, audit_redaction_file, load_redaction_rules,
-    redact_document, text_redaction_audit,
+    redact_document, redact_object, text_redaction_audit,
 )
+from agent_eval.review_queue import (ReviewQueueError, build_review_queue,
+                                     export_reviewed_gold, review_queue_case)
 from agent_eval.robustness import VARIANT_TYPES, run_robustness
-from agent_eval.repeated import analyze_repeated_runs, text_repeated_report
+from agent_eval.repeated import (analyze_repeated_runs, plan_sample_size,
+                                 text_repeated_report)
 from agent_eval.results import ResultError, load_results
 from agent_eval.runner import (RunnerError, _scenario_fingerprint, execute_scenarios,
                                execution_runner_key, load_runner)
@@ -99,6 +102,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--judge-cache", type=Path, help="cache semantic judge results in this JSON file")
     run.add_argument("--judge-repetitions", type=int, default=1, help="repeat semantic judgments for stability (default: 1)")
     run.add_argument("--bundle-dir", type=Path, help="write a self-contained, hash-verified run bundle to a new directory")
+    run.add_argument("--redaction-config", type=Path,
+                     help="redact configured fields from reports and bundle artifacts after scoring")
     _add_budget_arguments(run)
     _add_tag_filters(run)
 
@@ -267,11 +272,45 @@ def build_parser() -> argparse.ArgumentParser:
     repeat.add_argument("--strict", action="store_true", help="fail when any run is missing scenario results")
     repeat.add_argument("--min-runs", type=int, default=2, help="minimum number of run files required (default: 2)")
     repeat.add_argument("--confidence", type=float, default=0.95, help="Wilson interval confidence, between 0.5 and 1 (default: 0.95)")
+    repeat.add_argument("--bootstrap-samples", type=int, default=4000,
+                        help="run-cluster bootstrap samples (minimum: 100; default: 4000)")
+    repeat.add_argument("--seed", type=int, default=0, help="reproducible bootstrap seed")
     repeat.add_argument(
         "--min-pass-rate", type=float,
         help="fail unless the overall Wilson lower bound meets this pass-rate threshold (0–1)",
     )
     _add_tag_filters(repeat)
+
+    power = commands.add_parser("power", help="estimate repeated-run count for a target pass-rate effect")
+    power.add_argument("--baseline-rate", required=True, type=float, help="expected baseline pass rate (0–1, exclusive endpoints)")
+    power.add_argument("--minimum-effect", required=True, type=float, help="smallest absolute improvement worth detecting")
+    power.add_argument("--scenario-count", required=True, type=int, help="number of scenarios evaluated in each independent run")
+    power.add_argument("--confidence", type=float, default=0.95, help="two-sided confidence level (default: 0.95)")
+    power.add_argument("--target-power", type=float, default=0.8, help="desired detection power (default: 0.8)")
+    power.add_argument("--intraclass-correlation", type=float, default=0.0,
+                       help="estimated within-run outcome correlation (default: 0; use pilot data)")
+    power.add_argument("--format", choices=("text", "json"), default="text")
+    power.add_argument("--output", type=Path)
+
+    review_queue = commands.add_parser("review-queue", help="triage uncertain grader outcomes and export reviewed gold examples")
+    review_commands = review_queue.add_subparsers(dest="review_command", required=True)
+    review_build = review_commands.add_parser("build", help="build or refresh a review queue from one evaluated run")
+    review_build.add_argument("scenarios", type=Path)
+    review_build.add_argument("--responses", required=True, type=Path)
+    review_build.add_argument("--output", required=True, type=Path)
+    review_build.add_argument("--low", type=float, default=0.4, help="lower borderline score (default: 0.4)")
+    review_build.add_argument("--high", type=float, default=0.7, help="upper borderline score (default: 0.7)")
+    review_case = review_commands.add_parser("review", help="record a human pass/fail decision for a queue case")
+    review_case.add_argument("queue", type=Path)
+    review_case.add_argument("case_id")
+    review_case.add_argument("--decision", choices=("pass", "fail"), required=True)
+    review_case.add_argument("--reviewed-by", required=True)
+    review_case.add_argument("--reviewed-at", help="review date in YYYY-MM-DD format")
+    review_case.add_argument("--notes", default="")
+    review_export = review_commands.add_parser("export-gold", help="export reviewed cases for judge or grounding calibration")
+    review_export.add_argument("queue", type=Path)
+    review_export.add_argument("--kind", choices=("judge", "evidence"), default="judge")
+    review_export.add_argument("--output", required=True, type=Path)
 
     run_agent = commands.add_parser("run-agent", help="execute scenarios through an installed agent runner")
     run_agent.add_argument("scenarios", type=Path, help="scenario YAML file or directory")
@@ -302,6 +341,8 @@ def build_parser() -> argparse.ArgumentParser:
     run_agent.add_argument("--judge-cache", type=Path, help="cache semantic judge results in this JSON file")
     run_agent.add_argument("--judge-repetitions", type=int, default=1, help="repeat semantic judgments for stability (default: 1)")
     run_agent.add_argument("--bundle-dir", type=Path, help="write a self-contained, hash-verified run bundle to a new directory")
+    run_agent.add_argument("--redaction-config", type=Path,
+                           help="redact configured fields from reports, persisted state, results, and bundle artifacts")
     _add_budget_arguments(run_agent)
     _add_tag_filters(run_agent)
 
@@ -318,6 +359,8 @@ def build_parser() -> argparse.ArgumentParser:
         cache_detail.add_argument("scenarios", type=Path, help="scenario YAML file or directory")
         cache_detail.add_argument("--runner-key", required=True, help="same runner identity used by run-agent")
         cache_detail.add_argument("--seed", type=int, help="explicit run seed, if one was used")
+        cache_detail.add_argument("--redaction-config", type=Path,
+                                  help="redaction policy used when the cache was populated")
         cache_detail.add_argument("--format", choices=("text", "json"), default="text")
         cache_detail.add_argument("--output", type=Path)
     cache_prune = cache_commands.add_parser("prune", help="remove entries older than a specified age")
@@ -589,6 +632,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="repeat semantic judgments for stability (default: 1)")
     replay.add_argument("--no-judges", action="store_true",
                         help="skip semantic judge graders; deterministic local graders still run")
+    replay.add_argument("--redaction-config", type=Path,
+                        help="redact configured fields from the replay report")
 
     mutate = commands.add_parser("mutate", help="check whether scenarios catch representative trace regressions")
     mutate.add_argument("scenarios", type=Path, help="scenario YAML file or directory")
@@ -674,7 +719,9 @@ def main(argv: list[str] | None = None) -> int:
                 requested_scenarios = load_scenarios(args.scenarios)
                 report = explain_cache(
                     args.cache_file, requested_scenarios,
-                    runner_key=execution_runner_key(args.runner_key, args.seed),
+                    runner_key=execution_runner_key(
+                        args.runner_key, args.seed, load_redaction_rules(args.redaction_config),
+                    ),
                 )
                 if args.format == "json":
                     rendered = json.dumps(report, indent=2, ensure_ascii=False)
@@ -922,6 +969,7 @@ def main(argv: list[str] | None = None) -> int:
                 judge_repetitions=args.judge_repetitions,
                 skip_semantic_judges=args.no_judges,
             )
+            report = redact_object(report, load_redaction_rules(args.redaction_config))
             if args.format == "json":
                 rendered = json_report(report)
             elif args.format == "html":
@@ -963,6 +1011,56 @@ def main(argv: list[str] | None = None) -> int:
                         else text_grounding_calibration_report(report))
             _write_output(args.output, rendered)
             return 0 if report["passed_gate"] else 1
+
+        if args.command == "power":
+            plan = plan_sample_size(
+                baseline_rate=args.baseline_rate, minimum_effect=args.minimum_effect,
+                scenario_count=args.scenario_count, confidence=args.confidence,
+                target_power=args.target_power,
+                intraclass_correlation=args.intraclass_correlation,
+            )
+            rendered = json.dumps(plan, indent=2, ensure_ascii=False) if args.format == "json" else (
+                f"Estimated independent runs required: {plan['estimated_independent_runs_required']}\n"
+                f"Scenarios per run: {plan['scenario_count_per_run']}\n"
+                f"Baseline / candidate pass rate: {plan['baseline_rate']:.1%} / {plan['candidate_rate']:.1%}\n"
+                f"Minimum effect: {plan['minimum_effect']:.1%}; power: {plan['target_power']:.1%}; "
+                f"confidence: {plan['confidence']:.1%}\n"
+                f"Within-run correlation: {plan['intraclass_correlation']:.3f} "
+                f"(design effect {plan['design_effect']:.3f})\n"
+                "Approximate planning estimate; validate correlation and effect size with pilot runs."
+            )
+            _write_output(args.output, rendered)
+            return 0
+
+        if args.command == "review-queue":
+            if args.review_command == "build":
+                all_scenarios = load_scenarios(args.scenarios)
+                selected = filter_scenarios(all_scenarios)
+                results = _selected_results(args.responses, all_scenarios, selected)
+                evaluation = evaluate(selected, results)
+                queue = build_review_queue(
+                    selected, results, evaluation, low=args.low, high=args.high,
+                    existing=args.output if args.output.exists() else None,
+                )
+                args.output.parent.mkdir(parents=True, exist_ok=True)
+                import yaml
+                args.output.write_text(yaml.safe_dump(queue, sort_keys=False, allow_unicode=True), encoding="utf-8")
+                print(json.dumps({"queue": str(args.output), "added": queue["added"],
+                                  "pending": queue["pending"], "reviewed": queue["reviewed"]}, indent=2))
+                return 0
+            if args.review_command == "review":
+                reviewed = review_queue_case(
+                    args.queue, args.case_id, expected_passed=args.decision == "pass",
+                    reviewed_by=args.reviewed_by, reviewed_at=args.reviewed_at, notes=args.notes,
+                )
+                print(json.dumps({"id": reviewed["id"], "status": reviewed["status"],
+                                  "expected_passed": reviewed["expected_passed"],
+                                  "reviewed_by": reviewed["reviewed_by"],
+                                  "reviewed_at": reviewed["reviewed_at"]}, indent=2))
+                return 0
+            exported = export_reviewed_gold(args.queue, args.output, kind=args.kind)
+            print(json.dumps(exported, indent=2))
+            return 0
 
         if args.command == "adapt":
             adapter = PathMappingAdapter.from_yaml(args.mapping)
@@ -1601,6 +1699,8 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError(f"Repeated-run analysis requires at least {args.min_runs} result files")
             if args.min_pass_rate is not None and not 0 <= args.min_pass_rate <= 1:
                 raise ValueError("--min-pass-rate must be between 0 and 1")
+            if args.bootstrap_samples < 100:
+                raise ValueError("--bootstrap-samples must be at least 100")
             reports = [
                 evaluate(
                     scenarios,
@@ -1609,7 +1709,10 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 for run_path in args.runs
             ]
-            repeated = analyze_repeated_runs(reports, confidence=args.confidence, scenarios=scenarios)
+            repeated = analyze_repeated_runs(
+                reports, confidence=args.confidence, scenarios=scenarios,
+                bootstrap_samples=args.bootstrap_samples, seed=args.seed,
+            )
             if args.format == "json":
                 rendered = json.dumps(repeated, indent=2, ensure_ascii=False)
             elif args.format == "html":
@@ -1648,6 +1751,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "run-agent":
+            redaction_rules = load_redaction_rules(args.redaction_config)
             runner = load_runner(args.runner)
             execution_stats: dict[str, int] = {}
             runner_version = getattr(runner, "version", "unspecified")
@@ -1656,7 +1760,8 @@ def main(argv: list[str] | None = None) -> int:
                     raise RunnerError("--check-cache requires --cache")
                 preflight = explain_cache(
                     args.cache, scenarios,
-                    runner_key=execution_runner_key(f"{args.runner}@{runner_version}", args.seed),
+                    runner_key=execution_runner_key(f"{args.runner}@{runner_version}", args.seed,
+                                                    redaction_rules),
                 )
                 print(json.dumps(preflight, indent=2, ensure_ascii=False), file=sys.stderr)
                 if not preflight["compatible"]:
@@ -1682,6 +1787,7 @@ def main(argv: list[str] | None = None) -> int:
                     provider_limits=_parse_provider_limits(args.provider_limit),
                     scenario_timeout=args.scenario_timeout, cancel_event=cancel_event,
                     seed=args.seed,
+                    redaction_rules=redaction_rules,
                 )
             except RunnerError as exc:
                 if not hasattr(exc, "partial_results"):
@@ -1707,12 +1813,13 @@ def main(argv: list[str] | None = None) -> int:
             results = attach_provenance(scenarios, results, runner_key=runner_key,
                                         evaluation_config=evaluation_config)
             args.results.write_text(
-                "".join(json.dumps(result_as_dict(result), ensure_ascii=False) + "\n" for result in results),
+                "".join(json.dumps(redact_document(result_as_dict(result), redaction_rules), ensure_ascii=False) + "\n" for result in results),
                 encoding="utf-8",
             )
             if args.provenance_manifest:
                 _write_output(args.provenance_manifest,
-                              json.dumps(provenance_manifest(results), indent=2, ensure_ascii=False))
+                              json.dumps(redact_document(provenance_manifest(results), redaction_rules),
+                                         indent=2, ensure_ascii=False))
             report = evaluate(scenarios, {result.scenario: result for result in results}, strict=not execution_stats.get("cancelled", 0) and not execution_failed,
                               judge_cache=args.judge_cache, judge_repetitions=args.judge_repetitions)
             report.execution["agent_execution"] = execution_stats
@@ -1720,6 +1827,7 @@ def main(argv: list[str] | None = None) -> int:
                 report, {result.scenario: result for result in results}, len(scenarios),
                 max_cost_usd=args.max_cost_usd, max_input_tokens=args.max_input_tokens,
                 max_output_tokens=args.max_output_tokens, max_p95_latency_ms=args.max_p95_latency_ms)
+            report = redact_object(report, redaction_rules)
             if args.bundle_dir:
                 create_bundle(args.bundle_dir, args.scenarios, scenarios,
                               {result.scenario: result for result in results}, report,
@@ -1739,7 +1847,8 @@ def main(argv: list[str] | None = None) -> int:
                                "budgets": {"max_cost_usd": args.max_cost_usd,
                                            "max_input_tokens": args.max_input_tokens,
                                            "max_output_tokens": args.max_output_tokens,
-                                           "max_p95_latency_ms": args.max_p95_latency_ms}})
+                                           "max_p95_latency_ms": args.max_p95_latency_ms}},
+                              redaction_rules=redaction_rules)
             if args.format == "json":
                 rendered = json_report(report)
             elif args.format == "html":
@@ -1756,6 +1865,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if report.failed == 0 and budgets_passed and not execution_failed else 1
 
         results = _selected_results(args.responses, all_scenarios, scenarios)
+        redaction_rules = load_redaction_rules(args.redaction_config)
         report = evaluate(scenarios, results, strict=args.strict,
                           judge_cache=args.judge_cache, judge_repetitions=args.judge_repetitions)
         report, budgets_passed = apply_budgets(
@@ -1771,10 +1881,12 @@ def main(argv: list[str] | None = None) -> int:
                            "budgets": {"max_cost_usd": args.max_cost_usd,
                                        "max_input_tokens": args.max_input_tokens,
                                        "max_output_tokens": args.max_output_tokens,
-                                       "max_p95_latency_ms": args.max_p95_latency_ms}})
+                                       "max_p95_latency_ms": args.max_p95_latency_ms}},
+                          redaction_rules=redaction_rules)
+        report = redact_object(report, redaction_rules)
     except (AdapterError, BundleError, CacheError, ConformanceHistoryError, DraftError, GateProfileError, HistoryError,
             GraderError, MinimizeError, RedactionError, RunnerError, ScenarioError, ResultError,
-            OSError, ValueError) as exc:
+            ReviewQueueError, OSError, ValueError) as exc:
         print(f"agent-eval: error: {exc}", file=sys.stderr)
         return 2
 

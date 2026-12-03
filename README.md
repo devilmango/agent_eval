@@ -47,6 +47,10 @@ The core package has no model-provider or agent-framework dependency. Optional r
 - **Confidence-aware comparisons** — estimate paired bootstrap intervals for pass rate and scenario-level quality metrics in candidate and experiment comparisons.
 - **Risk-based release gates** — apply separate pass-rate thresholds to the full suite, critical tags, and named scenarios across repeated runs.
 - **Trace redaction** — remove or mask configured fields before raw traces are adapted or turned into scenario drafts.
+- **Artifact-wide redaction** — apply configured rules before reports, result files, execution caches, checkpoints, provenance sidecars, and run bundles are written.
+- **Run-aware statistics** — estimate repeated-run intervals by resampling whole runs, and plan run counts using a target effect size and pilot correlation estimate.
+- **Human grader review queues** — collect failed, borderline, and disagreeing grader outcomes, record reviewer decisions, and export reviewed calibration examples.
+- **Cross-CI templates** — run validation and publish JUnit, SARIF, and HTML artifacts in GitLab CI and Azure Pipelines.
 
 Built-in checks are deterministic and work over structured traces. Semantic judges are opt-in plugins; the core does not make provider calls or require model credentials.
 
@@ -180,8 +184,10 @@ use. `--runner-key` must match the identity recorded by `run-agent` (the runner
 entry-point name and its version, or `unspecified` when it has no version):
 
 ```bash
-agent-eval cache explain .agent-eval/cache.json scenarios/ --runner-key my-agent@v2
-agent-eval cache check .agent-eval/cache.json scenarios/ --runner-key my-agent@v2
+agent-eval cache explain .agent-eval/cache.json scenarios/ --runner-key my-agent@v2 \
+  --redaction-config examples/artifact-redaction.yaml
+agent-eval cache check .agent-eval/cache.json scenarios/ --runner-key my-agent@v2 \
+  --redaction-config examples/artifact-redaction.yaml
 agent-eval run-agent scenarios/ --runner my-agent --cache .agent-eval/cache.json \
   --check-cache --results run.jsonl
 ```
@@ -678,6 +684,34 @@ rules:
 
 The same `--redaction-config` option is available on `adapt`, `adapt-framework`, and `adapt-otel`. Redaction is opt-in; keep raw exports access-controlled and configure the fields used by your trace schema. See [`examples/trace-redaction.yaml`](examples/trace-redaction.yaml).
 
+Use the same path-based policy to redact persisted evaluation artifacts. `run` and `run-agent` score the original in-memory data, then redact report fields and artifacts before writing them. `run-agent` also sanitizes cache/checkpoint entries at write time; its cache identity includes the redaction policy hash so results captured under different policies are not mixed. `replay-bundle` can redact its newly generated report:
+
+```bash
+agent-eval run-agent scenarios/ --runner my-agent --results run.jsonl \
+  --cache .agent-eval/cache.json --checkpoint .agent-eval/checkpoint.json \
+  --redaction-config examples/artifact-redaction.yaml --bundle-dir artifacts/run
+agent-eval replay-bundle artifacts/run --redaction-config examples/artifact-redaction.yaml \
+  --format html --output replay.html
+```
+
+Redaction happens after scoring to preserve the original evaluation. A redacted cache/checkpoint can no longer reproduce graders that need removed fields; choose policy paths that protect sensitive data without removing values required for future scoring. Rules are applied relative to each artifact document, so add paths for both result and scenario shapes when needed. Redaction is opt-in and does not rewrite the input response file.
+
+Use `**.answer` to redact a named field at any depth, including failure timelines; `[*]` matches list elements at a specific path. The checked-in [`examples/artifact-redaction.yaml`](examples/artifact-redaction.yaml) is a starting point, not a universal policy. If you use a redaction policy with `cache check` or `cache explain`, pass the same `--redaction-config` so its policy fingerprint matches the stored cache.
+
+### Review uncertain grader outcomes
+
+Create or refresh a queue from captured results. Failed scenarios, borderline grader scores (default `0.4`–`0.7`), and disagreements among graders are included. Review each candidate and export accepted labels to a gold set:
+
+```bash
+agent-eval review-queue build scenarios/ --responses run.jsonl --output review-queue.yaml
+agent-eval review-queue review review-queue.yaml "$CASE_ID" \
+  --decision pass --reviewed-by reviewer@example.com --notes "Supported by cited policy"
+agent-eval review-queue export-gold review-queue.yaml --kind judge --output reviewed-judge-gold.yaml
+agent-eval calibrate-judge reviewed-judge-gold.yaml --judge my-judge --min-accuracy 0.9
+```
+
+Use `--kind evidence` to export reviewed examples with evidence into the schema consumed by `calibrate-grounding`. Pending cases are never exported; case decisions retain reviewer and date metadata in the queue. Use separate judge gold files when cases have different rubrics.
+
 Audit rule coverage before processing a batch. Rules marked `required: true` should match every trace record; `--strict` makes missing matches fail a CI step. Optional rules still report match counts and unmatched records:
 
 ```yaml
@@ -936,14 +970,25 @@ agent-eval repeat scenarios/ \
 
 Agent Eval analyzes supplied result files; it does not launch the agent or choose a model sampling configuration. The report includes each metric's mean, sample standard deviation, and observed range, plus per-scenario pass frequency and the run numbers that failed. It identifies scenarios that pass in some runs and fail in others, groups their failure reasons, and summarizes instability by scenario tag, recorded model, and prompt version. `repeat` requires at least two runs and exits `1` if any run has failed scenarios.
 
-Repeated-run reports also include Wilson score confidence intervals for the overall and per-scenario pass rates. Gate a release on the lower confidence bound with `--min-pass-rate`; the gate fails if the lower bound is below the requested threshold, even when the observed pass rate is higher. Set `--confidence` (default `0.95`) to a value between `0.5` and `1`, and `--min-runs` (default `2`) to require a minimum number of captures:
+Repeated-run reports include run-cluster bootstrap confidence intervals with a conservative effective-sample Wilson guard for small or degenerate samples. The report estimates within-run intraclass correlation and effective scenario count. Gate a release on the lower confidence bound with `--min-pass-rate`; the gate fails if the lower bound is below the requested threshold, even when the observed pass rate is higher. Set `--confidence` (default `0.95`), `--bootstrap-samples` (default `4000`), `--seed` (default `0`), and `--min-runs` (default `2`):
 
 ```bash
 agent-eval repeat scenarios/ --runs runs/*.jsonl \
-  --min-runs 10 --confidence 0.95 --min-pass-rate 0.98 --strict
+  --min-runs 10 --confidence 0.95 --bootstrap-samples 4000 \
+  --seed 17 --min-pass-rate 0.98 --strict
 ```
 
-The interval measures uncertainty in the aggregate scenario pass proportion, assuming each scenario result is a Bernoulli outcome. It does not correct for correlated runs, scenario selection bias, or incomplete scenario coverage. Choose a run count and threshold appropriate to the risk; a small sample can have a wide interval even with no observed failures.
+Confidence intervals resample whole run files as clusters, keeping outcomes from the same run together. This accounts for within-run scenario dependence; it still assumes the supplied runs are independent and representative. Choose the number of runs and threshold appropriate to the risk. A small number of runs can produce wide or coarse intervals.
+
+Estimate how many independent runs may be needed to detect a pass-rate improvement. Supply a pilot estimate for within-run correlation when available:
+
+```bash
+agent-eval power --baseline-rate 0.90 --minimum-effect 0.05 \
+  --scenario-count 40 --intraclass-correlation 0.08 \
+  --target-power 0.80 --confidence 0.95 --format json
+```
+
+The planning command uses a two-sided normal approximation and equal-sized run clusters. Its correlation input should come from pilot runs; it is a planning aid, not a guarantee of power for a selected suite.
 
 Investigate failures automatically by rerunning only scenarios that failed in a
 baseline capture. Each repetition uses the next integer seed. Results are
@@ -1148,7 +1193,7 @@ Run the same command after your application creates `run.jsonl`. A failed scenar
 
 The example assumes your preceding CI steps installed this package and generated the result file. Agent Eval intentionally does not start your agent or manage model credentials.
 
-The included [GitHub Actions workflow](.github/workflows/ci.yml) runs the unit suite across Python 3.10–3.12, evaluates the checked-in sample results, checks a repeated-run gate, creates HTML reports, and uploads them as workflow artifacts.
+The included [GitHub Actions workflow](.github/workflows/ci.yml) runs the unit suite across Python 3.10–3.12, evaluates the checked-in sample results, checks a repeated-run gate, creates HTML reports, and uploads them as workflow artifacts. Ready-to-use [GitLab CI](.gitlab-ci.yml) and [Azure Pipelines](azure-pipelines.yml) templates run the same unit and sample evaluation checks, publish JUnit test results, and retain SARIF/HTML artifacts.
 
 ## Understand the metrics
 
@@ -1177,9 +1222,9 @@ agent_eval/
 
 ## Current scope
 
-Agent Eval is an early, local-first harness. It evaluates structured traces, uses exact identifier matching for deterministic checks, and produces aggregate metrics plus scenario-level failure details. Runner and judge plugins execute in-process and may make provider calls, so install only trusted integrations. Built-in answer graders are simple deterministic checks, and confidence intervals assume independent Bernoulli outcomes. Treat scores as evidence about the scenarios and captures you supplied, and expand the suite as you learn about real user behavior and failure modes.
+Agent Eval is an early, local-first harness. It evaluates structured traces, uses exact identifier matching for deterministic checks, and produces aggregate metrics plus scenario-level failure details. Runner and judge plugins execute in-process and may make provider calls, so install only trusted integrations. Built-in answer graders are simple deterministic checks, and run-cluster confidence intervals assume independent runs. Treat scores as evidence about the scenarios and captures you supplied, and expand the suite as you learn about real user behavior and failure modes.
 
-The repository includes GitHub Actions CI for Python 3.10–3.12, unit validation, and the example evaluation command.
+The repository includes GitHub Actions, GitLab CI, and Azure Pipelines examples for unit validation and sample evaluations.
 
 ## Related projects
 

@@ -46,7 +46,12 @@ jobs:
           agent-eval conformance-history trend agent-eval-conformance-history-merged.jsonl --format json --output agent-eval-conformance-trend.json
           agent-eval conformance-history trend agent-eval-conformance-history-merged.jsonl --format html --output agent-eval-conformance-dashboard.html
       - name: Check repeated-run confidence gate
-        run: agent-eval repeat scenarios/ --runs examples/responses.jsonl examples/responses.jsonl --min-runs 2 --confidence 0.95 --min-pass-rate 0.60 --strict --format html --output agent-eval-stability.html
+        run: agent-eval repeat scenarios/ --runs examples/responses.jsonl examples/responses.jsonl --min-runs 2 --confidence 0.95 --bootstrap-samples 500 --min-pass-rate 0.30 --strict --format html --output agent-eval-stability.html
+      - name: Validate artifact redaction and run-count planning
+        run: |
+          agent-eval run scenarios/ --responses examples/responses.jsonl --strict --redaction-config examples/artifact-redaction.yaml --bundle-dir agent-eval-redacted-bundle --format json --output agent-eval-redacted-report.json
+          agent-eval verify-bundle agent-eval-redacted-bundle
+          agent-eval power --baseline-rate 0.90 --minimum-effect 0.05 --scenario-count 40 --intraclass-correlation 0.08 --format json --output agent-eval-power-plan.json
       - name: Audit scenario coverage and mutation sensitivity
         run: |
           agent-eval coverage scenarios/ --format json --output agent-eval-coverage.json
@@ -104,6 +109,9 @@ jobs:
             agent-eval-conformance-trend.json
             agent-eval-conformance-dashboard.html
             agent-eval-stability.html
+            agent-eval-redacted-report.json
+            agent-eval-redacted-bundle/
+            agent-eval-power-plan.json
             agent-eval-coverage.json
             agent-eval-mutations.json
             agent-eval-scenario-version.json

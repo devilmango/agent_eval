@@ -1,0 +1,17 @@
+# Example only: adjust paths for your scenario and runner schemas.
+# Rules are applied relative to each artifact document.
+rules:
+  - path: '**.answer'
+    action: mask
+  - path: turns[*].answer
+    action: mask
+  - path: '**.notes'
+    action: remove
+  - path: '**.api_key'
+    action: remove
+  - path: '**.authorization'
+    action: remove
+  - path: '**.patient_id'
+    action: mask
+  - path: '**.user'
+    action: mask

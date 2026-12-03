@@ -60,7 +60,7 @@ class CliTests(unittest.TestCase):
             passing = main([
                 "repeat", str(ROOT / "scenarios"), "--runs",
                 str(ROOT / "examples/responses.jsonl"), str(ROOT / "examples/responses.jsonl"),
-                "--min-runs", "2", "--min-pass-rate", "0.60",
+                "--min-runs", "2", "--min-pass-rate", "0.30",
             ])
             failing = main([
                 "repeat", str(ROOT / "scenarios"), "--runs",

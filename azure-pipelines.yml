@@ -1,0 +1,58 @@
+trigger:
+  - main
+  - master
+
+pr:
+  - main
+  - master
+
+pool:
+  vmImage: ubuntu-latest
+
+strategy:
+  matrix:
+    Python310:
+      python.version: "3.10"
+    Python311:
+      python.version: "3.11"
+    Python312:
+      python.version: "3.12"
+
+steps:
+  - task: UsePythonVersion@0
+    inputs:
+      versionSpec: "$(python.version)"
+      architecture: x64
+    displayName: Use Python $(python.version)
+
+  - script: |
+      python -m pip install --upgrade pip
+      python -m pip install -e ".[signing]"
+    displayName: Install Agent Eval
+
+  - script: python -m unittest discover -s tests -v
+    displayName: Run unit tests
+
+  - script: |
+      agent-eval run scenarios/ --responses examples/responses.jsonl --strict --format junit --output agent-eval-junit.xml
+      agent-eval run scenarios/ --responses examples/responses.jsonl --strict --format sarif --output agent-eval.sarif
+      agent-eval run scenarios/ --responses examples/responses.jsonl --strict --format html --output agent-eval-report.html
+      agent-eval repeat scenarios/ --runs examples/responses.jsonl examples/responses.jsonl --min-runs 2 --bootstrap-samples 500 --min-pass-rate 0.30 --strict --format json --output agent-eval-stability.json
+      mkdir -p agent-eval-artifacts
+      cp agent-eval-junit.xml agent-eval.sarif agent-eval-report.html agent-eval-stability.json agent-eval-artifacts/
+    displayName: Evaluate sample agent results
+
+  - task: PublishTestResults@2
+    condition: always()
+    inputs:
+      testResultsFormat: JUnit
+      testResultsFiles: agent-eval-junit.xml
+      failTaskOnFailedTests: true
+      testRunTitle: Agent Eval scenarios (Python $(python.version))
+
+  - task: PublishPipelineArtifact@1
+    condition: always()
+    inputs:
+      targetPath: $(System.DefaultWorkingDirectory)/agent-eval-artifacts
+      artifact: agent-eval-reports-python-$(python.version)
+      publishLocation: pipeline
